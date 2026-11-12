@@ -49,6 +49,17 @@ Tool availability depends on each agent's assigned tools and security control. I
 
 The generated Spring Boot example shows a Kafka listener handing messages to an ingestion service, with a circuit-breaker fallback for persistence failures. The UUIDv7 generation, ISO 20022 mapping, persistence, and DLQ actions are placeholders or simulations in this sample.
 
+```mermaid
+flowchart LR
+    T[Kafka ledger topic] -->|raw message| C[LedgerKafkaConsumer<br/>@KafkaListener]
+    C --> S[LedgerIngestionService]
+    S --> I[Generate transaction ID<br/>(UUIDv7 placeholder)]
+    I --> M[Map payload to ISO 20022<br/>(placeholder)]
+    M --> CB[Resilience4j circuit breaker<br/>persistTransaction<br/>(simulated persistence)]
+    CB -->|success| OK[Transaction persisted]
+    CB -->|failure, open circuit, or timeout| F[fallbackToDLQ<br/>(DLQ publication placeholder)]
+```
+
 The listener generates an ID, maps the incoming payload, and calls the persistence service:
 
 ```java
