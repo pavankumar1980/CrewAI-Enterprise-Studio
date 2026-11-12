@@ -51,13 +51,13 @@ The generated Spring Boot example shows a Kafka listener handing messages to an 
 
 ```mermaid
 flowchart LR
-    T[Kafka ledger topic] -->|raw message| C[LedgerKafkaConsumer<br/>@KafkaListener]
-    C --> S[LedgerIngestionService]
-    S --> I[Generate transaction ID<br/>(UUIDv7 placeholder)]
-    I --> M[Map payload to ISO 20022<br/>(placeholder)]
-    M --> CB[Resilience4j circuit breaker<br/>persistTransaction<br/>(simulated persistence)]
-    CB -->|success| OK[Transaction persisted]
-    CB -->|failure, open circuit, or timeout| F[fallbackToDLQ<br/>(DLQ publication placeholder)]
+    T["Kafka ledger topic"] -->|"raw message"| C["LedgerKafkaConsumer (@KafkaListener)"]
+    C --> S["LedgerIngestionService"]
+    S --> I["Generate transaction ID (UUIDv7 placeholder)"]
+    I --> M["Map payload to ISO 20022 (placeholder)"]
+    M --> CB["Resilience4j circuit breaker: persistTransaction (simulated persistence)"]
+    CB -->|"success"| OK["Transaction persisted"]
+    CB -->|"failure, open circuit, or timeout"| F["fallbackToDLQ (DLQ publication placeholder)"]
 ```
 
 The listener generates an ID, maps the incoming payload, and calls the persistence service:
