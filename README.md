@@ -13,6 +13,37 @@ A Streamlit application for building and running project-scoped, multi-agent Cre
 - Browse execution traces and export deliverables as Markdown or PDF.
 - Export and import project bundles.
 
+## Architecture overview
+
+```mermaid
+flowchart LR
+    user["User"] --> app["Streamlit app and navigation"]
+    app --> pages["Projects, Crew Studio, catalogs, traces, and settings"]
+    pages --> db["Project-scoped SQLite configuration and traces"]
+    pages --> studio["Crew Studio"]
+    db --> studio
+    studio --> crew["CrewAI agents, tasks, and orchestration"]
+    studio --> llm_factory["Worker and optional manager LLM construction"]
+    llm_factory --> providers["Ollama or configured API model providers"]
+    providers --> crew
+    studio --> resolver["Assigned tool and MCP resolution"]
+    db --> resolver
+    resolver --> builtin["Built-in and custom Python tools"]
+    resolver --> mcp["MCP clients"]
+    mcp --> servers["Configured MCP servers"]
+    resolver --> documents["PDF and CSV document search"]
+    documents --> embeddings["Optional embedding provider"]
+    documents --> crew
+    builtin --> files["Local files and generated artifacts"]
+    crew --> result["Execution result and task outputs"]
+    result --> traces["Project trace history in SQLite"]
+    result --> exports["Markdown and PDF deliverables"]
+    pages --> bundle["Project bundle export and import"]
+    result --> logs["Local execution log"]
+```
+
+The SQLite database, CrewAI storage, generated files, and execution log are local runtime data stored separately from the source code and excluded from version control.
+
 ## Requirements
 
 - Python with `pip` and virtual-environment support.
@@ -103,8 +134,6 @@ These excerpts are from `src/main/java/com/ledger/ingestion/LedgerIngestionPipel
 | `token_utils.py` | Optional DeepSeek prompt-token estimation |
 | `export_utils.py` | PDF, Markdown, and project bundle export/import |
 | `ui/` | Streamlit pages for projects, studio, catalogs, traces, and settings |
-
-The SQLite database, CrewAI storage, generated files, and execution log are runtime data and are intentionally excluded from version control.
 
 ## Security notes
 
