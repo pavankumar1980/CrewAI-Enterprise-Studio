@@ -45,6 +45,41 @@ Open the local URL printed by Streamlit. On first launch, the application initia
 
 Tool availability depends on each agent's assigned tools and security control. In particular, file-writing, shell, and custom Python tools can affect the local machine; only enable them for trusted workflows.
 
+## Generated code sample
+
+The generated Spring Boot example shows a Kafka listener handing messages to an ingestion service, with a circuit-breaker fallback for persistence failures. The UUIDv7 generation, ISO 20022 mapping, persistence, and DLQ actions are placeholders or simulations in this sample.
+
+The listener generates an ID, maps the incoming payload, and calls the persistence service:
+
+```java
+String transactionId = ingestionService.generateTransactionId();
+String isoPayload = ingestionService.mapToIso20022(rawMessage);
+
+try {
+    ingestionService.persistTransaction(transactionId, isoPayload);
+} catch (Exception e) {
+    // Fallback handled by CircuitBreaker, but catching here for explicit logging if needed.
+}
+```
+
+Persistence is annotated with Resilience4j's circuit breaker, with a fallback method for failures:
+
+```java
+@CircuitBreaker(name = "persistenceService", fallbackMethod = "fallbackToDLQ")
+public void persistTransaction(String transactionId, String isoPayload) throws Exception {
+    Thread.sleep(100); // Must complete < 500ms
+    System.out.println("SUCCESS: Transaction " + transactionId + " persisted successfully.");
+}
+
+public void fallbackToDLQ(String transactionId, String isoPayload, Throwable t) {
+    System.err.println("FAILURE: Circuit Breaker tripped for " + transactionId
+            + ". Routing to DLQ. Error: " + t.getMessage());
+    // Logic to push to Dead Letter Queue (DLQ)
+}
+```
+
+These excerpts are from `src/main/java/com/ledger/ingestion/LedgerIngestionPipeline.java` in the generated sample.
+
 ## Project layout
 
 | Path | Purpose |
