@@ -1,0 +1,165 @@
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from crewai.mcp import MCPServerStdio
+from specialist_orchestration import (
+    MAX_SPECIALIST_OBJECTIVE_LENGTH,
+    SpecialistDispatchBudget,
+    SpecialistDispatchError,
+    format_specialist_catalog,
+    redact_secrets,
+    select_dynamic_specialists,
+    validate_specialist_profile,
+)
+from tools_engine import resolve_mcp_servers_for_agent
+from ui.views_studio import DualLogger
+
+
+class SpecialistOrchestrationTests(unittest.TestCase):
+    def setUp(self):
+        self.profiles = [
+            {"name": "Researcher", "assigned_model_name": "Research Model", "tools": ["Search"], "mcp_servers": ["Docs"]},
+            {"name": "Reviewer", "assigned_model_name": "[Project Default]", "tools": [], "mcp_servers": []},
+        ]
+
+    def test_dispatch_uses_only_exact_catalog_profile_and_objective(self):
+        budget = SpecialistDispatchBudget(self.profiles, max_dispatches=1)
+        received = []
+
+        result = budget.dispatch(
+            "Researcher",
+            "Find current API guidance.",
+            lambda profile, objective: received.append((profile["name"], objective)) or "Research complete",
+        )
+
+        self.assertEqual(result, "Research complete")
+        self.assertEqual(received, [("Researcher", "Find current API guidance.")])
+        with self.assertRaises(SpecialistDispatchError):
+            budget.dispatch("researcher", "Use an unconfigured identity.", lambda *_: "unexpected")
+
+    def test_dispatch_budget_and_single_use_are_enforced(self):
+        budget = SpecialistDispatchBudget(self.profiles, max_dispatches=1)
+        runner = lambda profile, objective: "done"
+        budget.dispatch("Researcher", "First task", runner)
+
+        with self.assertRaisesRegex(SpecialistDispatchError, "only be dispatched once"):
+            budget.dispatch("Researcher", "Repeated task", runner)
+        with self.assertRaisesRegex(SpecialistDispatchError, "limit"):
+            budget.dispatch("Reviewer", "Second specialist", runner)
+
+    def test_catalog_describes_profiles_without_using_secrets_as_identity_filters(self):
+        profiles = [
+            {
+                "name": "Researcher-AbC123",
+                "role": "API researcher",
+                "goal": "Find reliable docs",
+                "task_spec": "Summarize API behavior and examples.",
+                "assigned_model_name": "Research Model",
+                "tools": ["Search"],
+                "mcp_servers": ["Docs"],
+            },
+            {"name": "Active Agent", "role": "Active", "goal": "Already selected"},
+        ]
+        candidates = select_dynamic_specialists(profiles, {"Active Agent"})
+        budget = SpecialistDispatchBudget(candidates)
+        description = format_specialist_catalog(budget.catalog_entries, ["AbC123"])
+
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(budget.available_names, ("Researcher-AbC123",))
+        self.assertIn("specialist_1", description)
+        self.assertIn("Name=Researcher-[REDACTED]", description)
+        self.assertIn("Role=API researcher", description)
+        self.assertIn("Goal=Find reliable docs", description)
+        self.assertIn("Task=Summarize API behavior and examples.", description)
+        self.assertIn("Tools=Search", description)
+        self.assertIn("MCP=Docs", description)
+        self.assertNotIn("AbC123", description)
+
+        dispatched = []
+        budget.dispatch_reference(
+            "specialist_1",
+            "Research the API.",
+            lambda profile, objective: dispatched.append(profile["name"]) or "done",
+        )
+        self.assertEqual(dispatched, ["Researcher-AbC123"])
+        with self.assertRaises(SpecialistDispatchError):
+            budget.dispatch_reference("Researcher-[REDACTED]", "Try by name", lambda *_: "no")
+
+    def test_invalid_or_oversized_objectives_are_rejected(self):
+        budget = SpecialistDispatchBudget(self.profiles)
+        runner = lambda profile, objective: "unexpected"
+
+        with self.assertRaisesRegex(SpecialistDispatchError, "required"):
+            budget.dispatch("Researcher", "  ", runner)
+        with self.assertRaisesRegex(SpecialistDispatchError, "characters or fewer"):
+            budget.dispatch(
+                "Researcher",
+                "x" * (MAX_SPECIALIST_OBJECTIVE_LENGTH + 1),
+                runner,
+            )
+
+    def test_profile_assignments_must_be_configured_and_enabled(self):
+        models = [{"name": "Research Model"}]
+        tools = [{"name": "Search", "status": "Ready"}]
+        mcps = [{"name": "Docs", "status": "Ready"}]
+        validate_specialist_profile(self.profiles[0], models, tools, mcps)
+
+        with self.subTest("missing model"):
+            with self.assertRaisesRegex(SpecialistDispatchError, "model profile"):
+                validate_specialist_profile(self.profiles[0], [], tools, mcps)
+        with self.subTest("disabled tool"):
+            with self.assertRaisesRegex(SpecialistDispatchError, "tool that is not enabled"):
+                validate_specialist_profile(
+                    self.profiles[0], models, [{"name": "Search", "status": "Disabled"}], mcps
+                )
+        with self.subTest("unconfigured tool"):
+            with self.assertRaisesRegex(SpecialistDispatchError, "unconfigured tool"):
+                validate_specialist_profile(self.profiles[0], models, [], mcps)
+        with self.subTest("missing MCP"):
+            with self.assertRaisesRegex(SpecialistDispatchError, "unconfigured MCP"):
+                validate_specialist_profile(self.profiles[0], models, tools, [])
+
+    def test_mcp_assignments_resolve_to_native_crewai_clients(self):
+        configured_server = {
+            "name": "Project Docs",
+            "transport": "stdio",
+            "command_or_url": "node",
+            "args": ["docs-server"],
+            "env": {},
+            "status": "Ready",
+        }
+        with patch("tools_engine.db_get_mcp_servers", return_value=[configured_server]):
+            clients = resolve_mcp_servers_for_agent(12, ["Project Docs"])
+
+        self.assertEqual(len(clients), 1)
+        self.assertIsInstance(clients[0], MCPServerStdio)
+        self.assertEqual(clients[0].command, "node")
+        self.assertEqual(clients[0].args, ["docs-server"])
+
+    def test_configured_secrets_are_redacted_case_insensitively(self):
+        self.assertEqual(
+            redact_secrets("Authorization: AbC123 and abc123", ["AbC123"]),
+            "Authorization: [REDACTED] and [REDACTED]",
+        )
+
+    def test_execution_logger_redacts_secrets_added_after_setup(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = Path(temp_dir) / "execution.log"
+            terminal = io.StringIO()
+            secrets = []
+            with patch("sys.stdout", terminal):
+                logger = DualLogger(str(log_path), secrets)
+                secrets.append("AbC123")
+                logger.write("Token AbC123\n")
+                logger.close()
+
+            self.assertNotIn("AbC123", terminal.getvalue())
+            self.assertNotIn("AbC123", log_path.read_text(encoding="utf-8"))
+            self.assertIn("[REDACTED]", terminal.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

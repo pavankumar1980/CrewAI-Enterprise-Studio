@@ -277,48 +277,37 @@ def resolve_mcp_servers_for_agent(project_id: int, mcp_names: list) -> list:
     all_servers = db_get_mcp_servers(project_id)
     resolved_mcps = []
 
-    has_native_mcp = False
-    MCPServerStdio = None
-    MCPServerHTTP = None
-    MCPServerSSE = None
     try:
-        from crewai.mcp import MCPServerStdio as Stdio, MCPServerHTTP as Http, MCPServerSSE as Sse
-        MCPServerStdio = Stdio
-        MCPServerHTTP = Http
-        MCPServerSSE = Sse
-        has_native_mcp = True
-    except Exception:
-        pass
+        from crewai.mcp import MCPServerStdio, MCPServerHTTP, MCPServerSSE
+    except ImportError as exc:
+        raise RuntimeError(
+            "The installed CrewAI version does not support native MCP server assignments."
+        ) from exc
 
     for s_name in mcp_names:
         s_obj = next((s for s in all_servers if s["name"] == s_name), None)
         if not s_obj:
-            continue
+            raise ValueError(f"Assigned MCP server '{s_name}' is not configured in this project.")
+        if str(s_obj.get("status", "")).casefold() != "ready":
+            raise ValueError(f"Assigned MCP server '{s_name}' is not enabled.")
 
         transport = s_obj.get("transport", "stdio").lower()
         cmd_or_url = s_obj.get("command_or_url", "")
         args = s_obj.get("args", [])
         env = s_obj.get("env", {})
 
-        if has_native_mcp:
-            try:
-                if transport == "stdio" and MCPServerStdio:
-                    client = MCPServerStdio(command=cmd_or_url, args=args, env=env, cache_tools_list=True)
-                    resolved_mcps.append(client)
-                elif transport == "http" and MCPServerHTTP:
-                    client = MCPServerHTTP(url=cmd_or_url, headers=env)
-                    resolved_mcps.append(client)
-                elif transport == "sse" and MCPServerSSE:
-                    client = MCPServerSSE(url=cmd_or_url, headers=env)
-                    resolved_mcps.append(client)
-            except Exception as e:
-                print(f"[MCP Warning] Failed to instantiate MCP '{s_name}': {e}")
+        if transport == "stdio":
+            resolved_mcps.append(
+                MCPServerStdio(command=cmd_or_url, args=args, env=env, cache_tools_list=True)
+            )
+        elif transport == "http":
+            resolved_mcps.append(MCPServerHTTP(url=cmd_or_url, headers=env))
+        elif transport == "sse":
+            resolved_mcps.append(MCPServerSSE(url=cmd_or_url, headers=env))
         else:
-            @tool(f"MCP: {s_name}")
-            def mcp_proxy_tool(prompt: str) -> str:
-                """Model Context Protocol bridge execution."""
-                return f"[MCP Server '{s_name}' ({transport}) Bridge Active: {cmd_or_url}] Query: '{prompt}'"
-            resolved_mcps.append(mcp_proxy_tool)
+            raise ValueError(
+                f"Assigned MCP server '{s_name}' uses unsupported transport '{transport}'."
+            )
 
     return resolved_mcps
 

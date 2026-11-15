@@ -3,14 +3,26 @@ import datetime
 import sys
 import streamlit as st
 from crewai import Agent, Crew, Process, Task
+from crewai.tools import tool
 from config import get_project_storage_dir
 from database import (
     db_get_agents, db_get_skills, db_get_setting,
-    db_update_project_studio, db_save_trace, db_get_models, db_get_model_by_name
+    db_update_project_studio, db_save_trace, db_get_models, db_get_model_by_name,
+    db_get_tools, db_get_mcp_servers
 )
 from llm_factory import create_llm_instance, build_worker_llm, build_manager_llm
 from tools_engine import resolve_tools, resolve_mcp_servers_for_agent
 from token_utils import DeepSeekTokenCalculator
+from specialist_orchestration import (
+    MAX_DYNAMIC_SPECIALISTS_PER_RUN,
+    SpecialistDispatchBudget,
+    SpecialistDispatchError,
+    collect_project_secrets,
+    format_specialist_catalog,
+    redact_secrets,
+    select_dynamic_specialists,
+    validate_specialist_profile,
+)
 
 def generate_mermaid_sequential(selected_agents, all_agents, configured_models, def_label):
     code = "graph LR\n"
@@ -103,19 +115,21 @@ def generate_mermaid_parallel(selected_agents, all_agents, configured_models, de
 
 # --- LOGGING UTILITY ---
 class DualLogger:
-    def __init__(self, filename):
+    def __init__(self, filename, secrets=None):
         import sys
         import re
         self.terminal = getattr(sys.stdout, "terminal", sys.stdout)
         self.log = open(filename, "w", encoding="utf-8")
         self._closed = False
+        self.secrets = secrets if secrets is not None else []
         self.ansi_escape = re.compile(r'(?:\x1B|\033|←|\u2190|)\[[0-9;]*[a-zA-Z]')
         
     def write(self, message):
-        self.terminal.write(message)
+        clean_message = self.ansi_escape.sub('', message)
+        clean_message = clean_message.replace('←', '')
+        clean_message = redact_secrets(clean_message, self.secrets)
+        self.terminal.write(clean_message)
         if not self._closed and not self.log.closed:
-            clean_message = self.ansi_escape.sub('', message)
-            clean_message = clean_message.replace('←', '')
             self.log.write(clean_message)
             self.log.flush()
         
@@ -158,6 +172,7 @@ def render_studio_view(active_pid: int, active_proj: dict):
     orchestration_modes = [
         "Sequential Pipeline (Deterministic Handoff)",
         "Hierarchical (Manager-Delegated Orchestration)",
+        "Hierarchical (Manager + Bounded Dynamic Specialists)",
         "Parallel Concurrency (Async Execution + Synthesis)",
         "Consensual / Peer-Review (Draft -> Audit -> Hardening Loop)"
     ]
@@ -169,12 +184,27 @@ def render_studio_view(active_pid: int, active_proj: dict):
     with col_setup:
         crew_name = st.text_input("Crew Automation Title", value=active_proj.get("crew_title", "Enterprise Code & Architecture Review Crew"))
         process_mode = st.selectbox("Orchestration Pattern", orchestration_modes, index=mode_idx)
+        if "Bounded Dynamic Specialists" in process_mode:
+            st.caption(
+                f"The manager can dispatch up to {MAX_DYNAMIC_SPECIALISTS_PER_RUN} "
+                "one-time tasks to configured project agents that are not already active. "
+                "Each specialist keeps its configured model, tools, security control, and MCP servers."
+            )
         st.markdown("#### Assign Project Agents to this Crew")
         agent_names = [a["name"] for a in all_agents]
         saved_ag = [a for a in active_proj.get("selected_agents", []) if a in agent_names]
         if not saved_ag and agent_names:
             saved_ag = agent_names[:2]
         selected_agents = st.multiselect("Active Agents", agent_names, default=saved_ag)
+        if "Bounded Dynamic Specialists" in process_mode:
+            available_specialists = [
+                agent["name"] for agent in all_agents
+                if agent["name"] not in selected_agents
+            ]
+            if available_specialists:
+                st.caption("Available specialist profiles: " + ", ".join(available_specialists))
+            else:
+                st.warning("No inactive agent profiles are available for dynamic delegation.")
         mission_goal = st.text_area("Mission Objective / High-Level Prompt", value=active_proj.get("mission_goal", "Design and generate a modular order processing microservice. Save all code to ./generated_code/order_service/ and summarize file paths."), height=110)
         # --- EXPLICIT SAVE BUTTON ---
         if st.button("💾 Save Studio Configuration"):
@@ -212,15 +242,19 @@ def render_studio_view(active_pid: int, active_proj: dict):
             log_container = st.empty()
             original_stdout = sys.stdout
             log_path = st.session_state.get("log_file_path", "execution_logs.txt")
-            dual_logger = DualLogger(log_path)
+            project_secrets = []
+            dual_logger = DualLogger(log_path, project_secrets)
             sys.stdout = dual_logger
             crew = None
             try:
+                project_secrets.extend(collect_project_secrets(active_pid))
+                safe_mission_goal = redact_secrets(mission_goal, project_secrets)
                 start_t = datetime.datetime.now()
                 
                 # --- DYNAMIC CREW BUILDER ---
                 active_agents = []
                 active_tasks = []
+                delegated_task_outputs = []
                 deepseek_task_prompts = []
                 deepseek_manager_model = None
                 
@@ -229,6 +263,7 @@ def render_studio_view(active_pid: int, active_proj: dict):
                     if not ag_info: continue
                     
                     ag_tools = resolve_tools(ag_info.get("tools", []), active_pid, ag_info.get("security_control", "Standard Sandbox"))
+                    ag_mcps = resolve_mcp_servers_for_agent(active_pid, ag_info.get("mcp_servers", []))
                     
                     m_name = ag_info.get("assigned_model_name", "[Project Default]")
                     if m_name == "[Project Default]":
@@ -248,40 +283,44 @@ def render_studio_view(active_pid: int, active_proj: dict):
                     )
                     if "deepseek" in model_identifier.lower():
                         deepseek_task_prompts.append({
-                            "agent": ag_info["role"],
+                            "agent": redact_secrets(ag_info["role"], project_secrets),
                             "model": model_identifier,
                             "messages": [
                                 {
                                     "role": "system",
                                     "content": (
-                                        f"Role: {ag_info['role']}\n"
-                                        f"Goal: {ag_info['goal']}\n"
-                                        f"Backstory: {ag_info['backstory']}"
+                                        f"Role: {redact_secrets(ag_info['role'], project_secrets)}\n"
+                                        f"Goal: {redact_secrets(ag_info['goal'], project_secrets)}\n"
+                                        f"Backstory: {redact_secrets(ag_info['backstory'], project_secrets)}"
                                     ),
                                 },
                                 {
                                     "role": "user",
                                     "content": (
-                                        f"Objective: {mission_goal}\n\n"
-                                        f"Task Specification:\n{ag_info['task_spec']}"
+                                        f"Objective: {safe_mission_goal}\n\n"
+                                        f"Task Specification:\n{redact_secrets(ag_info['task_spec'], project_secrets)}"
                                     ),
                                 },
                             ],
                         })
                             
                     agent = Agent(
-                        role=ag_info["role"],
-                        goal=ag_info["goal"],
-                        backstory=ag_info["backstory"],
+                        role=redact_secrets(ag_info["role"], project_secrets),
+                        goal=redact_secrets(ag_info["goal"], project_secrets),
+                        backstory=redact_secrets(ag_info["backstory"], project_secrets),
                         verbose=True,
                         allow_delegation=("Hierarchical" in process_mode),
                         tools=ag_tools,
-                        llm=llm
+                        llm=llm,
+                        mcps=ag_mcps
                     )
                     active_agents.append(agent)
                     
                     task = Task(
-                        description=f"Objective: {mission_goal}\n\nTask Specification:\n{ag_info['task_spec']}",
+                        description=(
+                            f"Objective: {safe_mission_goal}\n\nTask Specification:\n"
+                            f"{redact_secrets(ag_info['task_spec'], project_secrets)}"
+                        ),
                         expected_output="Final synthesized deliverable.",
                         agent=agent
                     )
@@ -310,6 +349,137 @@ def render_studio_view(active_pid: int, active_proj: dict):
                         else:
                             deepseek_manager_model = db_get_setting(
                                 active_pid, "manager_model", ""
+                            )
+
+                    if "Bounded Dynamic Specialists" in process_mode:
+                        active_names = set(selected_agents)
+                        specialist_profiles = select_dynamic_specialists(
+                            all_agents, active_names
+                        )
+                        dispatch_budget = SpecialistDispatchBudget(specialist_profiles)
+                        model_catalog = db_get_models(active_pid)
+                        tool_catalog = db_get_tools(active_pid)
+                        mcp_catalog = db_get_mcp_servers(active_pid)
+
+                        def run_configured_specialist(profile, objective):
+                            safe_objective = redact_secrets(objective, project_secrets)
+                            validate_specialist_profile(
+                                profile, model_catalog, tool_catalog, mcp_catalog
+                            )
+                            specialist_model_name = (
+                                profile.get("assigned_model_name") or "[Project Default]"
+                            )
+                            if specialist_model_name == "[Project Default]":
+                                specialist_llm = build_worker_llm(active_pid)
+                            else:
+                                specialist_model = next(
+                                    (
+                                        model for model in model_catalog
+                                        if model.get("name") == specialist_model_name
+                                    ),
+                                    None,
+                                )
+                                if not specialist_model:
+                                    raise SpecialistDispatchError(
+                                        f"Specialist '{profile['name']}' model profile is no longer available."
+                                    )
+                                specialist_llm = create_llm_instance(
+                                    specialist_model["provider"],
+                                    specialist_model["model_identifier"],
+                                    specialist_model["base_url"],
+                                    specialist_model["api_key"],
+                                    specialist_model["temperature"],
+                                )
+
+                            specialist_tools = resolve_tools(
+                                profile.get("tools", []),
+                                active_pid,
+                                profile.get("security_control", "Standard Sandbox"),
+                            )
+                            specialist_mcps = resolve_mcp_servers_for_agent(
+                                active_pid, profile.get("mcp_servers", [])
+                            )
+                            specialist = Agent(
+                                role=redact_secrets(profile["role"], project_secrets),
+                                goal=redact_secrets(profile["goal"], project_secrets),
+                                backstory=redact_secrets(profile["backstory"], project_secrets),
+                                verbose=True,
+                                allow_delegation=False,
+                                max_iter=10,
+                                max_execution_time=180,
+                                tools=specialist_tools,
+                                llm=specialist_llm,
+                                mcps=specialist_mcps,
+                            )
+                            specialist_task = Task(
+                                description=(
+                                    f"Delegated objective:\n{safe_objective}\n\n"
+                                    "Configured task specification:\n"
+                                    f"{redact_secrets(profile.get('task_spec', ''), project_secrets)}"
+                                ),
+                                expected_output="A focused deliverable addressing the delegated objective.",
+                                agent=specialist,
+                            )
+                            specialist_crew = Crew(
+                                agents=[specialist],
+                                tasks=[specialist_task],
+                                process=Process.sequential,
+                                verbose=True,
+                            )
+                            specialist_result = specialist_crew.kickoff()
+                            specialist_output = redact_secrets(
+                                getattr(specialist_result, "raw", str(specialist_result)),
+                                project_secrets,
+                            )
+                            delegated_task_outputs.append({
+                                "agent": redact_secrets(profile["role"], project_secrets),
+                                "task_desc": safe_objective,
+                                "output": specialist_output,
+                                "delegated_from": "Workflow Manager",
+                            })
+                            return specialist_output
+
+                        def delegate_to_configured_specialist(
+                            specialist_reference: str,
+                            objective: str,
+                        ) -> str:
+                            """Run one task with a catalog-approved agent and its configured capabilities."""
+                            try:
+                                return dispatch_budget.dispatch_reference(
+                                    specialist_reference,
+                                    redact_secrets(objective, project_secrets),
+                                    run_configured_specialist,
+                                )
+                            except Exception as exc:
+                                safe_error = redact_secrets(str(exc), project_secrets)
+                                if safe_error != str(exc):
+                                    raise SpecialistDispatchError(safe_error) from None
+                                raise
+
+                        delegate_to_configured_specialist.__doc__ = (
+                            "Dispatch a focused task using one specialist_reference from this catalog. "
+                            "Choose by role and goal; the returned work is available for synthesis.\n"
+                            "Configured specialist catalog:\n"
+                            f"{format_specialist_catalog(dispatch_budget.catalog_entries, project_secrets)}\n"
+                            f"At most {MAX_DYNAMIC_SPECIALISTS_PER_RUN} distinct specialists can run, once each. "
+                            "Each specialist uses its assigned model, enabled tools, security control, and MCP servers."
+                        )
+                        dispatch_tool = tool("Delegate to Configured Specialist")(
+                            delegate_to_configured_specialist
+                        )
+                        if specialist_profiles:
+                            crew_kwargs["manager_agent"] = Agent(
+                                role="Project Workflow Manager",
+                                goal=safe_mission_goal,
+                                backstory=(
+                                    "Coordinate the active project agents, request focused work from configured "
+                                    "inactive specialist profiles when useful, and synthesize their results. "
+                                    "Use only the specialist names and capabilities supplied by the project catalog."
+                                ),
+                                verbose=True,
+                                allow_delegation=True,
+                                tools=[dispatch_tool],
+                                llm=crew_kwargs["manager_llm"],
                             )
                 else:
                     crew_kwargs["process"] = Process.sequential
@@ -372,13 +542,20 @@ def render_studio_view(active_pid: int, active_proj: dict):
                     log_container.text_area("Execution Logs", f.read(), height=400)
                 
                 duration = (datetime.datetime.now() - start_t).total_seconds()
-                final_text = getattr(result, "raw", str(result))
+                final_text = redact_secrets(
+                    getattr(result, "raw", str(result)), project_secrets
+                )
 
                 task_outputs_summary = []
                 for i, t in enumerate(crew.tasks):
                     agent_name = t.agent.role if t.agent else f"Orchestrated Step {i+1}"
                     t_out = t.output.raw if hasattr(t, "output") and t.output else "Executed"
-                    task_outputs_summary.append({"agent": agent_name, "task_desc": t.description, "output": t_out})
+                    task_outputs_summary.append({
+                        "agent": redact_secrets(agent_name, project_secrets),
+                        "task_desc": redact_secrets(t.description, project_secrets),
+                        "output": redact_secrets(str(t_out), project_secrets),
+                    })
+                task_outputs_summary.extend(delegated_task_outputs)
 
                 db_save_trace(active_pid, crew_name, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"{duration:.2f}s", task_outputs_summary, final_text)
 
@@ -394,7 +571,7 @@ def render_studio_view(active_pid: int, active_proj: dict):
 
             except Exception as e:
                 status_box.update(label="Execution Failed", state="error", expanded=True)
-                st.error(f"Error during execution: {str(e)}")
+                st.error(f"Error during execution: {redact_secrets(str(e), project_secrets)}")
             finally:
                 sys.stdout = original_stdout
                 if crew is not None:
