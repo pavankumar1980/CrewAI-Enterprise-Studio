@@ -7,13 +7,22 @@ from config import get_project_storage_dir
 from database import (
     db_get_agents, db_get_skills, db_get_setting,
     db_update_project_studio, db_save_trace, db_get_models, db_get_model_by_name,
+    db_set_setting,
     db_get_tools, db_get_mcp_servers
 )
 from llm_factory import create_llm_instance, build_worker_llm, build_manager_llm
+from model_selector import (
+    AUTO_MODEL_PROFILE,
+    detect_hardware,
+    fetch_installed_ollama_models,
+    select_best_model,
+)
 from tools_engine import resolve_tools, resolve_mcp_servers_for_agent
 from token_utils import DeepSeekTokenCalculator
 from specialist_orchestration import (
+    MAX_SPECIALIST_TIMEOUT_SECONDS,
     MAX_DYNAMIC_SPECIALISTS_PER_RUN,
+    MIN_SPECIALIST_TIMEOUT_SECONDS,
     SpecialistDispatchBudget,
     SpecialistDispatchError,
     build_bounded_dispatch_tool,
@@ -22,6 +31,7 @@ from specialist_orchestration import (
     collect_project_secrets,
     format_specialist_catalog,
     redact_secrets,
+    resolve_specialist_timeout,
     select_dynamic_specialists,
     validate_specialist_profile,
 )
@@ -37,7 +47,7 @@ def generate_mermaid_sequential(selected_agents, all_agents, configured_models, 
         m_list = ag_info.get("mcp_servers", []) if ag_info else []
         ag_m_name = ag_info.get("assigned_model_name", "[Project Default]") if ag_info else "[Project Default]"
         m_obj = next((m for m in configured_models if m["name"] == ag_m_name), None)
-        disp_m = f"{m_obj['name']}" if m_obj else def_label
+        disp_m = "Auto best-fit" if ag_m_name == AUTO_MODEL_PROFILE else (f"{m_obj['name']}" if m_obj else def_label)
         
         tools_str = "<br/>⚙️ " + ", ".join(t_list) if t_list else ""
         mcp_str = "<br/>⚡ " + ", ".join(m_list) if m_list else ""
@@ -68,7 +78,7 @@ def generate_mermaid_hierarchical(selected_agents, all_agents, configured_models
         m_list = ag_info.get("mcp_servers", []) if ag_info else []
         ag_m_name = ag_info.get("assigned_model_name", "[Project Default]") if ag_info else "[Project Default]"
         m_obj = next((m for m in configured_models if m["name"] == ag_m_name), None)
-        disp_m = f"{m_obj['name']}" if m_obj else def_label
+        disp_m = "Auto best-fit" if ag_m_name == AUTO_MODEL_PROFILE else (f"{m_obj['name']}" if m_obj else def_label)
         
         tools_str = "<br/>⚙️ " + ", ".join(t_list) if t_list else ""
         mcp_str = "<br/>⚡ " + ", ".join(m_list) if m_list else ""
@@ -97,7 +107,7 @@ def generate_mermaid_parallel(selected_agents, all_agents, configured_models, de
         m_list = ag_info.get("mcp_servers", []) if ag_info else []
         ag_m_name = ag_info.get("assigned_model_name", "[Project Default]") if ag_info else "[Project Default]"
         m_obj = next((m for m in configured_models if m["name"] == ag_m_name), None)
-        disp_m = f"{m_obj['name']}" if m_obj else def_label
+        disp_m = "Auto best-fit" if ag_m_name == AUTO_MODEL_PROFILE else (f"{m_obj['name']}" if m_obj else def_label)
         
         tools_str = "<br/>⚙️ " + ", ".join(t_list) if t_list else ""
         mcp_str = "<br/>⚡ " + ", ".join(m_list) if m_list else ""
@@ -193,6 +203,29 @@ def render_studio_view(active_pid: int, active_proj: dict):
                 "that are not already active. Each specialist keeps its configured model, tools, "
                 "security control, and MCP servers."
             )
+            saved_timeout = resolve_specialist_timeout(
+                db_get_setting(active_pid, "specialist_timeout_sec", "")
+            )
+            chosen_timeout = st.number_input(
+                "Specialist timeout (seconds)",
+                min_value=MIN_SPECIALIST_TIMEOUT_SECONDS,
+                max_value=MAX_SPECIALIST_TIMEOUT_SECONDS,
+                value=saved_timeout,
+                step=60,
+                help="Wall-clock limit for each dynamically dispatched specialist.",
+            )
+            if int(chosen_timeout) != saved_timeout:
+                db_set_setting(active_pid, "specialist_timeout_sec", str(int(chosen_timeout)))
+        auto_saved = str(db_get_setting(active_pid, "auto_model_selection", "false")).lower() == "true"
+        auto_model_all = st.checkbox(
+            "Auto-select the best-fit local model for every agent and specialist",
+            value=auto_saved,
+            help="Select an installed Ollama text model using task type and available RAM/VRAM. "
+                 "This overrides assigned profiles for the run; agents assigned '[Auto - Best Fit]' "
+                 "always use this behavior.",
+        )
+        if auto_model_all != auto_saved:
+            db_set_setting(active_pid, "auto_model_selection", "true" if auto_model_all else "false")
         st.markdown("#### Assign Project Agents to this Crew")
         agent_names = [a["name"] for a in all_agents]
         saved_ag = [a for a in active_proj.get("selected_agents", []) if a in agent_names]
@@ -271,6 +304,70 @@ def render_studio_view(active_pid: int, active_proj: dict):
                     specialist_catalog = format_specialist_catalog(
                         dispatch_budget.catalog_entries, project_secrets
                     )
+                auto_all = str(db_get_setting(active_pid, "auto_model_selection", "false")).lower() == "true"
+                auto_state = {}
+
+                def choose_auto_llm(profile_like, task_text):
+                    if not (auto_all or profile_like.get("assigned_model_name") == AUTO_MODEL_PROFILE):
+                        return None
+                    if "hardware" not in auto_state:
+                        auto_state["hardware"] = detect_hardware()
+                        local_url = next(
+                            (
+                                model.get("base_url")
+                                for model in configured_models
+                                if model.get("provider") == "Ollama (Local Default)"
+                                and model.get("base_url")
+                            ),
+                            "",
+                        )
+                        auto_state["installed"] = fetch_installed_ollama_models(local_url)
+                        inventory = auto_state["installed"]
+                        inventory_summary = (
+                            f"Ollama inventory: {len(inventory)} models"
+                            if inventory is not None
+                            else "Ollama unreachable; install status not verified"
+                        )
+                        print(
+                            f"[Auto Model Select] Hardware: {auto_state['hardware'].describe()}; "
+                            f"{inventory_summary}"
+                        )
+                    choice = select_best_model(
+                        task_text,
+                        configured_models,
+                        auto_state["hardware"],
+                        auto_state["installed"],
+                        needs_tools=bool(profile_like.get("tools")),
+                    )
+                    profile_label = redact_secrets(profile_like.get("name", "agent"), project_secrets)
+                    if choice is None:
+                        print(
+                            f"[Auto Model Select] {profile_label}: no suitable local model; "
+                            "using the assigned/default model."
+                        )
+                        return None
+                    selected_model = choice.profile
+                    print(
+                        f"[Auto Model Select] {profile_label} -> "
+                        f"{redact_secrets(selected_model['name'], project_secrets)} "
+                        f"({redact_secrets(choice.reason, project_secrets)})"
+                    )
+                    return (
+                        create_llm_instance(
+                            selected_model["provider"],
+                            selected_model["model_identifier"],
+                            selected_model["base_url"],
+                            selected_model["api_key"],
+                            selected_model["temperature"],
+                        ),
+                        selected_model,
+                    )
+
+                active_worker_roles = [
+                    redact_secrets(profile["role"], project_secrets)
+                    for profile in all_agents
+                    if profile["name"] in selected_agents
+                ]
                 
                 for ag_name in selected_agents:
                     ag_info = next((a for a in all_agents if a["name"] == ag_name), None)
@@ -280,7 +377,14 @@ def render_studio_view(active_pid: int, active_proj: dict):
                     ag_mcps = resolve_mcp_servers_for_agent(active_pid, ag_info.get("mcp_servers", []))
                     
                     m_name = ag_info.get("assigned_model_name", "[Project Default]")
-                    if m_name == "[Project Default]":
+                    auto_pick = choose_auto_llm(
+                        ag_info,
+                        f"{ag_info.get('role', '')} {ag_info.get('goal', '')} "
+                        f"{safe_mission_goal} {ag_info.get('task_spec', '')}",
+                    )
+                    if auto_pick:
+                        llm, model_info = auto_pick
+                    elif m_name in ("[Project Default]", AUTO_MODEL_PROFILE):
                         llm = build_worker_llm(active_pid)
                         model_info = next(
                             (m for m in configured_models if m.get("is_default")),
@@ -335,6 +439,7 @@ def render_studio_view(active_pid: int, active_proj: dict):
                             safe_mission_goal,
                             redact_secrets(ag_info["task_spec"], project_secrets),
                             specialist_catalog,
+                            active_worker_roles,
                         ) if bounded_dynamic_mode else (
                             f"Objective: {safe_mission_goal}\n\nTask Specification:\n"
                             f"{redact_secrets(ag_info['task_spec'], project_secrets)}"
@@ -373,6 +478,9 @@ def render_studio_view(active_pid: int, active_proj: dict):
                         model_catalog = db_get_models(active_pid)
                         tool_catalog = db_get_tools(active_pid)
                         mcp_catalog = db_get_mcp_servers(active_pid)
+                        specialist_timeout = resolve_specialist_timeout(
+                            db_get_setting(active_pid, "specialist_timeout_sec", "")
+                        )
 
                         def run_configured_specialist(profile, objective):
                             safe_objective = redact_secrets(objective, project_secrets)
@@ -382,7 +490,14 @@ def render_studio_view(active_pid: int, active_proj: dict):
                             specialist_model_name = (
                                 profile.get("assigned_model_name") or "[Project Default]"
                             )
-                            if specialist_model_name == "[Project Default]":
+                            auto_pick = choose_auto_llm(
+                                profile,
+                                f"{profile.get('role', '')} {safe_objective} "
+                                f"{profile.get('task_spec', '')}",
+                            )
+                            if auto_pick:
+                                specialist_llm = auto_pick[0]
+                            elif specialist_model_name in ("[Project Default]", AUTO_MODEL_PROFILE):
                                 specialist_llm = build_worker_llm(active_pid)
                             else:
                                 specialist_model = next(
@@ -419,7 +534,7 @@ def render_studio_view(active_pid: int, active_proj: dict):
                                 verbose=True,
                                 allow_delegation=False,
                                 max_iter=10,
-                                max_execution_time=180,
+                                max_execution_time=specialist_timeout,
                                 tools=specialist_tools,
                                 llm=specialist_llm,
                                 mcps=specialist_mcps,

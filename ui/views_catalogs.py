@@ -9,6 +9,7 @@ from database import (
     db_save_mcp_server, db_update_mcp_server, db_delete_mcp_server
 )
 from tools_engine import compile_custom_python_tool, DEFAULT_CUSTOM_TOOL_TEMPLATE
+from model_selector import AUTO_MODEL_PROFILE
 
 SECURITY_OPTIONS = [
     "Standard Sandbox",
@@ -33,7 +34,7 @@ def render_agents_view(active_pid: int, proj_name: str):
     current_agents = db_get_agents(active_pid)
     available_models = db_get_models(active_pid)
     model_profile_names = [m["name"] for m in available_models]
-    model_dropdown_options = ["[Project Default]"] + model_profile_names
+    model_dropdown_options = ["[Project Default]", AUTO_MODEL_PROFILE] + model_profile_names
 
     with st.expander("➕ Create & Register New Agent in Project"):
         c1, c2 = st.columns(2)
@@ -113,7 +114,9 @@ def render_agents_view(active_pid: int, proj_name: str):
                 
                 assigned_m = agent.get("assigned_model_name", "[Project Default]")
                 m_obj = next((m for m in available_models if m["name"] == assigned_m), None)
-                if m_obj:
+                if assigned_m == AUTO_MODEL_PROFILE:
+                    engine_badge = "🧠 Model: `[Auto - Best Fit]` (selected at run time)"
+                elif m_obj:
                     mm_tag = " 👁️ `[Vision]`" if m_obj["is_multimodal"] else ""
                     engine_badge = f"🧠 Model: **`{m_obj['name']}`** (`{m_obj['provider']}` / `{m_obj['model_identifier']}`){mm_tag}"
                 else:

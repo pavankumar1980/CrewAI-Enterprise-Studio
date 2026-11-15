@@ -145,12 +145,30 @@ def local_shell_tool(command: str) -> str:
     except Exception as e:
         return f"Shell error: {str(e)}"
 
+def _load_ddgs_class():
+    """Prefer the renamed `ddgs` package and support legacy installations."""
+    try:
+        from ddgs import DDGS
+        return DDGS
+    except ImportError:
+        pass
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        from duckduckgo_search import DDGS
+        return DDGS
+
+
 @tool("DuckDuckGo Search")
 def duckduckgo_tool(query: str) -> str:
     """Performs a live internet web search via DuckDuckGo and returns top snippets."""
     try:
-        from duckduckgo_search import DDGS
-        results = DDGS().text(query, max_results=3)
+        DDGS = _load_ddgs_class()
+        try:
+            max_results = max(1, int(os.environ.get("DUCKDUCKGO_SEARCH_MAX_RESULTS", "3")))
+        except ValueError:
+            max_results = 3
+        results = DDGS().text(query, max_results=max_results)
         if not results:
             return f"No search results returned for query: '{query}'."
         snippets = []
@@ -160,6 +178,8 @@ def duckduckgo_tool(query: str) -> str:
             link = r.get("href", "")
             snippets.append(f"**{title}**\n{body}\nLink: {link}")
         return "\n\n---\n\n".join(snippets)
+    except ImportError:
+        return "DuckDuckGo search unavailable: install the `ddgs` package."
     except Exception as e:
         return f"DuckDuckGo search error ({str(e)}). Query attempted: '{query}'."
 

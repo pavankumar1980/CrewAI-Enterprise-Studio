@@ -1,12 +1,36 @@
 import os
 import re
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 
 MAX_DYNAMIC_SPECIALISTS_PER_RUN = 3
 MAX_SPECIALIST_OBJECTIVE_LENGTH = 8000
+MAX_FAILED_ATTEMPTS_PER_SPECIALIST = 2
 PROJECT_DEFAULT_MODEL = "[Project Default]"
+DEFAULT_SPECIALIST_TIMEOUT_SECONDS = 900
+MIN_SPECIALIST_TIMEOUT_SECONDS = 60
+MAX_SPECIALIST_TIMEOUT_SECONDS = 7200
+DISPATCH_TOOL_NAME = "Dispatch Dynamic Specialist"
+
+from model_selector import AUTO_MODEL_PROFILE
+
+
+def resolve_specialist_timeout(configured=None) -> int:
+    """Resolve the project or environment timeout, clamped to a safe range."""
+    for raw in (configured, os.environ.get("SPECIALIST_MAX_EXECUTION_SECONDS")):
+        try:
+            value = int(float(str(raw).strip()))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return max(MIN_SPECIALIST_TIMEOUT_SECONDS, min(value, MAX_SPECIALIST_TIMEOUT_SECONDS))
+    return DEFAULT_SPECIALIST_TIMEOUT_SECONDS
+
+
+def _normalize_identifier(value) -> str:
+    text = str(value or "").strip().strip("'\"`[]()")
+    return " ".join(text.replace("_", " ").replace("-", " ").split()).casefold()
 
 
 class SpecialistDispatchError(ValueError):
@@ -29,8 +53,24 @@ class SpecialistDispatchBudget:
             f"specialist_{index}": profile
             for index, profile in enumerate(self._profiles.values(), start=1)
         }
+        aliases = {}
+        ambiguous = set()
+        for reference, profile in self._references.items():
+            for candidate in (reference, profile.get("name"), profile.get("role")):
+                key = _normalize_identifier(candidate)
+                if key and key in aliases and aliases[key] is not profile:
+                    ambiguous.add(key)
+                elif key:
+                    aliases[key] = profile
+        for key in ambiguous:
+            aliases.pop(key, None)
+        for reference, profile in self._references.items():
+            aliases[_normalize_identifier(reference)] = profile
+        self._aliases = aliases
         self._max_dispatches = max_dispatches
         self._dispatched = set()
+        self._failed_attempts = {}
+        self._dispatch_attempts = 0
         self._lock = threading.Lock()
 
     @property
@@ -43,6 +83,10 @@ class SpecialistDispatchBudget:
             {"reference": reference, "profile": profile}
             for reference, profile in self._references.items()
         )
+
+    def resolve_profile(self, identifier) -> dict | None:
+        """Resolve only unambiguous aliases of a profile from this project's catalog."""
+        return self._aliases.get(_normalize_identifier(identifier))
 
     def dispatch(self, agent_name: str, objective: str, runner: Callable[[dict, str], str]) -> str:
         if not isinstance(agent_name, str):
@@ -62,15 +106,28 @@ class SpecialistDispatchBudget:
                 )
             if agent_name in self._dispatched:
                 raise SpecialistDispatchError(
-                    "A specialist profile can only be dispatched once per run."
+                    "A specialist profile can only be dispatched once per run; reuse its result."
                 )
-            if len(self._dispatched) >= self._max_dispatches:
+            failures = self._failed_attempts.get(agent_name, 0)
+            if failures >= MAX_FAILED_ATTEMPTS_PER_SPECIALIST:
+                raise SpecialistDispatchError(
+                    f"This specialist already failed {MAX_FAILED_ATTEMPTS_PER_SPECIALIST} times. "
+                    "Proceed without it or simplify the objective."
+                )
+            if self._dispatch_attempts >= self._max_dispatches:
                 raise SpecialistDispatchError(
                     f"The per-run specialist dispatch limit ({self._max_dispatches}) has been reached."
                 )
+            self._dispatch_attempts += 1
             self._dispatched.add(agent_name)
 
-        return runner(profile, objective.strip())
+        try:
+            return runner(profile, objective.strip())
+        except Exception:
+            with self._lock:
+                self._dispatched.discard(agent_name)
+                self._failed_attempts[agent_name] = failures + 1
+            raise
 
     def dispatch_reference(
         self,
@@ -78,7 +135,7 @@ class SpecialistDispatchBudget:
         objective: str,
         runner: Callable[[dict, str], str],
     ) -> str:
-        profile = self._references.get(reference) if isinstance(reference, str) else None
+        profile = self.resolve_profile(reference) if isinstance(reference, str) else None
         if profile is None:
             raise SpecialistDispatchError(
                 "The requested specialist reference is not in this project's available agent catalog."
@@ -123,7 +180,18 @@ def build_bounded_task_description(
     mission_goal: str,
     task_spec: str,
     specialist_catalog: str,
+    active_names: Sequence[str] = (),
 ) -> str:
+    delegation_rules = ""
+    if active_names:
+        delegation_rules = (
+            "\n\nDelegation rules:\n"
+            f"- Active coworkers (valid ordinary delegation values): {', '.join(active_names)}.\n"
+            "- Configured specialists are not active coworkers. Ask an active worker to use "
+            f"'{DISPATCH_TOOL_NAME}' with specialist_reference='specialist_N' exactly as listed.\n"
+            "- Each specialist can return one successful result per run; reuse it instead of "
+            "dispatching that specialist again."
+        )
     return (
         f"Workflow objective:\n{mission_goal}\n\n"
         f"Suggested task focus:\n{task_spec}\n\n"
@@ -131,6 +199,7 @@ def build_bounded_task_description(
         f"{specialist_catalog or 'No inactive specialist profiles are available.'}\n\n"
         "Assign this task to the most suitable active project worker, who may use the bounded "
         "specialist dispatcher when additional expertise is needed. Synthesize the results."
+        f"{delegation_rules}"
     )
 
 
@@ -161,7 +230,7 @@ def build_bounded_dispatch_tool(
         f"At most {MAX_DYNAMIC_SPECIALISTS_PER_RUN} distinct specialists can run, once each. "
         "Each specialist uses its assigned model, enabled tools, security control, and MCP servers."
     )
-    return tool("Delegate to Configured Specialist")(dispatch_to_specialist)
+    return tool(DISPATCH_TOOL_NAME)(dispatch_to_specialist)
 
 
 def build_bounded_hierarchical_crew_kwargs(
@@ -193,7 +262,7 @@ def validate_specialist_profile(
 ) -> None:
     """Ensure every capability used for a specialist is currently configured and enabled."""
     assigned_model = profile.get("assigned_model_name") or PROJECT_DEFAULT_MODEL
-    if assigned_model != PROJECT_DEFAULT_MODEL and not any(
+    if assigned_model not in (PROJECT_DEFAULT_MODEL, AUTO_MODEL_PROFILE) and not any(
         model.get("name") == assigned_model for model in models
     ):
         raise SpecialistDispatchError(
