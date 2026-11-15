@@ -4,11 +4,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from crewai import Agent, Crew, Process, Task
 from crewai.mcp import MCPServerStdio
 from specialist_orchestration import (
     MAX_SPECIALIST_OBJECTIVE_LENGTH,
     SpecialistDispatchBudget,
     SpecialistDispatchError,
+    build_bounded_dispatch_tool,
+    build_bounded_hierarchical_crew_kwargs,
+    build_bounded_task_description,
     format_specialist_catalog,
     redact_secrets,
     select_dynamic_specialists,
@@ -87,6 +91,48 @@ class SpecialistOrchestrationTests(unittest.TestCase):
         self.assertEqual(dispatched, ["Researcher-AbC123"])
         with self.assertRaises(SpecialistDispatchError):
             budget.dispatch_reference("Researcher-[REDACTED]", "Try by name", lambda *_: "no")
+
+    def test_bounded_hierarchical_routing_uses_worker_dispatcher_and_unassigned_tasks(self):
+        budget = SpecialistDispatchBudget([{
+            "name": "Researcher",
+            "role": "API researcher",
+            "goal": "Find reliable docs",
+            "task_spec": "Summarize API behavior.",
+            "assigned_model_name": "Research Model",
+            "tools": ["Search"],
+            "mcp_servers": ["Docs"],
+        }])
+        catalog = format_specialist_catalog(budget.catalog_entries, [])
+        task_description = build_bounded_task_description(
+            "Review API design", "Assess compatibility", catalog
+        )
+        self.assertIn("Role=API researcher", task_description)
+        self.assertIn("Assign this task to the most suitable active project worker", task_description)
+
+        dispatch_tool = build_bounded_dispatch_tool(budget, lambda *_: "done", [])
+        worker = Agent(role="Worker", goal="Do work", backstory="Configured worker")
+        task = Task(
+            description=task_description,
+            expected_output="A reviewed design",
+            agent=worker,
+        )
+        crew_kwargs = build_bounded_hierarchical_crew_kwargs(
+            [worker], [task], "test-manager-model", dispatch_tool
+        )
+
+        self.assertNotIn("manager_agent", crew_kwargs)
+        self.assertIsNone(task.agent)
+        self.assertIn(dispatch_tool, worker.tools)
+        crew = Crew(**crew_kwargs)
+        self.assertEqual(crew.process, Process.hierarchical)
+        self.assertIsNone(crew.manager_agent)
+        self.assertIn(dispatch_tool, crew.agents[0].tools)
+        with patch("crewai.crew.create_llm", return_value=None):
+            crew._create_manager_agent()
+        self.assertFalse(any(
+            item.name == "Delegate to Configured Specialist"
+            for item in crew.manager_agent.tools
+        ))
 
     def test_invalid_or_oversized_objectives_are_rejected(self):
         budget = SpecialistDispatchBudget(self.profiles)

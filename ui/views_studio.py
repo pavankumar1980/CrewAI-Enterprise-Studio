@@ -3,7 +3,6 @@ import datetime
 import sys
 import streamlit as st
 from crewai import Agent, Crew, Process, Task
-from crewai.tools import tool
 from config import get_project_storage_dir
 from database import (
     db_get_agents, db_get_skills, db_get_setting,
@@ -17,6 +16,9 @@ from specialist_orchestration import (
     MAX_DYNAMIC_SPECIALISTS_PER_RUN,
     SpecialistDispatchBudget,
     SpecialistDispatchError,
+    build_bounded_dispatch_tool,
+    build_bounded_hierarchical_crew_kwargs,
+    build_bounded_task_description,
     collect_project_secrets,
     format_specialist_catalog,
     redact_secrets,
@@ -186,9 +188,10 @@ def render_studio_view(active_pid: int, active_proj: dict):
         process_mode = st.selectbox("Orchestration Pattern", orchestration_modes, index=mode_idx)
         if "Bounded Dynamic Specialists" in process_mode:
             st.caption(
-                f"The manager can dispatch up to {MAX_DYNAMIC_SPECIALISTS_PER_RUN} "
-                "one-time tasks to configured project agents that are not already active. "
-                "Each specialist keeps its configured model, tools, security control, and MCP servers."
+                f"The manager routes tasks to active workers, which can dispatch up to "
+                f"{MAX_DYNAMIC_SPECIALISTS_PER_RUN} one-time tasks to configured project agents "
+                "that are not already active. Each specialist keeps its configured model, tools, "
+                "security control, and MCP servers."
             )
         st.markdown("#### Assign Project Agents to this Crew")
         agent_names = [a["name"] for a in all_agents]
@@ -257,6 +260,17 @@ def render_studio_view(active_pid: int, active_proj: dict):
                 delegated_task_outputs = []
                 deepseek_task_prompts = []
                 deepseek_manager_model = None
+                bounded_dynamic_mode = "Bounded Dynamic Specialists" in process_mode
+                specialist_catalog = ""
+                dispatch_budget = None
+                if bounded_dynamic_mode:
+                    specialist_profiles = select_dynamic_specialists(
+                        all_agents, set(selected_agents)
+                    )
+                    dispatch_budget = SpecialistDispatchBudget(specialist_profiles)
+                    specialist_catalog = format_specialist_catalog(
+                        dispatch_budget.catalog_entries, project_secrets
+                    )
                 
                 for ag_name in selected_agents:
                     ag_info = next((a for a in all_agents if a["name"] == ag_name), None)
@@ -317,7 +331,11 @@ def render_studio_view(active_pid: int, active_proj: dict):
                     active_agents.append(agent)
                     
                     task = Task(
-                        description=(
+                        description=build_bounded_task_description(
+                            safe_mission_goal,
+                            redact_secrets(ag_info["task_spec"], project_secrets),
+                            specialist_catalog,
+                        ) if bounded_dynamic_mode else (
                             f"Objective: {safe_mission_goal}\n\nTask Specification:\n"
                             f"{redact_secrets(ag_info['task_spec'], project_secrets)}"
                         ),
@@ -351,12 +369,7 @@ def render_studio_view(active_pid: int, active_proj: dict):
                                 active_pid, "manager_model", ""
                             )
 
-                    if "Bounded Dynamic Specialists" in process_mode:
-                        active_names = set(selected_agents)
-                        specialist_profiles = select_dynamic_specialists(
-                            all_agents, active_names
-                        )
-                        dispatch_budget = SpecialistDispatchBudget(specialist_profiles)
+                    if bounded_dynamic_mode:
                         model_catalog = db_get_models(active_pid)
                         tool_catalog = db_get_tools(active_pid)
                         mcp_catalog = db_get_mcp_servers(active_pid)
@@ -439,48 +452,17 @@ def render_studio_view(active_pid: int, active_proj: dict):
                             })
                             return specialist_output
 
-                        def delegate_to_configured_specialist(
-                            specialist_reference: str,
-                            objective: str,
-                        ) -> str:
-                            """Run one task with a catalog-approved agent and its configured capabilities."""
-                            try:
-                                return dispatch_budget.dispatch_reference(
-                                    specialist_reference,
-                                    redact_secrets(objective, project_secrets),
-                                    run_configured_specialist,
-                                )
-                            except Exception as exc:
-                                safe_error = redact_secrets(str(exc), project_secrets)
-                                if safe_error != str(exc):
-                                    raise SpecialistDispatchError(safe_error) from None
-                                raise
-
-                        delegate_to_configured_specialist.__doc__ = (
-                            "Dispatch a focused task using one specialist_reference from this catalog. "
-                            "Choose by role and goal; the returned work is available for synthesis.\n"
-                            "Configured specialist catalog:\n"
-                            f"{format_specialist_catalog(dispatch_budget.catalog_entries, project_secrets)}\n"
-                            f"At most {MAX_DYNAMIC_SPECIALISTS_PER_RUN} distinct specialists can run, once each. "
-                            "Each specialist uses its assigned model, enabled tools, security control, and MCP servers."
+                        dispatch_tool = build_bounded_dispatch_tool(
+                            dispatch_budget,
+                            run_configured_specialist,
+                            project_secrets,
                         )
-                        dispatch_tool = tool("Delegate to Configured Specialist")(
-                            delegate_to_configured_specialist
-                        )
-                        if specialist_profiles:
-                            crew_kwargs["manager_agent"] = Agent(
-                                role="Project Workflow Manager",
-                                goal=safe_mission_goal,
-                                backstory=(
-                                    "Coordinate the active project agents, request focused work from configured "
-                                    "inactive specialist profiles when useful, and synthesize their results. "
-                                    "Use only the specialist names and capabilities supplied by the project catalog."
-                                ),
-                                verbose=True,
-                                allow_delegation=True,
-                                tools=[dispatch_tool],
-                                llm=crew_kwargs["manager_llm"],
-                            )
+                        crew_kwargs.update(build_bounded_hierarchical_crew_kwargs(
+                            active_agents,
+                            active_tasks,
+                            crew_kwargs["manager_llm"],
+                            dispatch_tool,
+                        ))
                 else:
                     crew_kwargs["process"] = Process.sequential
                 

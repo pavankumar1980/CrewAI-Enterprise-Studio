@@ -119,6 +119,72 @@ def format_specialist_catalog(entries: tuple[dict, ...], secrets: list[str]) -> 
     return "\n".join(rows)
 
 
+def build_bounded_task_description(
+    mission_goal: str,
+    task_spec: str,
+    specialist_catalog: str,
+) -> str:
+    return (
+        f"Workflow objective:\n{mission_goal}\n\n"
+        f"Suggested task focus:\n{task_spec}\n\n"
+        "Available configured specialists (dispatch by specialist_reference when useful):\n"
+        f"{specialist_catalog or 'No inactive specialist profiles are available.'}\n\n"
+        "Assign this task to the most suitable active project worker, who may use the bounded "
+        "specialist dispatcher when additional expertise is needed. Synthesize the results."
+    )
+
+
+def build_bounded_dispatch_tool(
+    dispatch_budget: SpecialistDispatchBudget,
+    runner: Callable[[dict, str], str],
+    secrets: list[str],
+):
+    from crewai.tools import tool
+
+    def dispatch_to_specialist(specialist_reference: str, objective: str) -> str:
+        """Dispatch a focused objective to a configured project specialist."""
+        try:
+            return dispatch_budget.dispatch_reference(
+                specialist_reference,
+                redact_secrets(objective, secrets),
+                runner,
+            )
+        except Exception as exc:
+            safe_error = redact_secrets(str(exc), secrets)
+            if safe_error != str(exc):
+                raise SpecialistDispatchError(safe_error) from None
+            raise
+
+    dispatch_to_specialist.__doc__ = (
+        "Dispatch a focused task using one specialist_reference from the configured catalog. "
+        f"Available profiles:\n{format_specialist_catalog(dispatch_budget.catalog_entries, secrets)}\n"
+        f"At most {MAX_DYNAMIC_SPECIALISTS_PER_RUN} distinct specialists can run, once each. "
+        "Each specialist uses its assigned model, enabled tools, security control, and MCP servers."
+    )
+    return tool("Delegate to Configured Specialist")(dispatch_to_specialist)
+
+
+def build_bounded_hierarchical_crew_kwargs(
+    agents: list,
+    tasks: list,
+    manager_llm,
+    dispatcher_tool,
+) -> dict:
+    from crewai import Process
+
+    for agent in agents:
+        agent.tools = [*(agent.tools or []), dispatcher_tool]
+    for task in tasks:
+        task.agent = None
+    return {
+        "agents": agents,
+        "tasks": tasks,
+        "verbose": True,
+        "process": Process.hierarchical,
+        "manager_llm": manager_llm,
+    }
+
+
 def validate_specialist_profile(
     profile: dict,
     models: list[dict],
