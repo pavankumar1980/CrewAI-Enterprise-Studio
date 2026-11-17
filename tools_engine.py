@@ -179,7 +179,7 @@ def duckduckgo_tool(query: str) -> str:
             snippets.append(f"**{title}**\n{body}\nLink: {link}")
         return "\n\n---\n\n".join(snippets)
     except ImportError:
-        return "DuckDuckGo search unavailable: install the `ddgs` package."
+        return "DuckDuckGo search unavailable: run `pip install -U ddgs`."
     except Exception as e:
         return f"DuckDuckGo search error ({str(e)}). Query attempted: '{query}'."
 

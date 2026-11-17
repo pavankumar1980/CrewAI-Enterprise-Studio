@@ -212,7 +212,8 @@ def render_studio_view(active_pid: int, active_proj: dict):
                 max_value=MAX_SPECIALIST_TIMEOUT_SECONDS,
                 value=saved_timeout,
                 step=60,
-                help="Wall-clock limit for each dynamically dispatched specialist.",
+                help="Wall-clock limit for each dynamically dispatched specialist. Raise it for "
+                     "slow local models (7B-14B code generation can take several minutes).",
             )
             if int(chosen_timeout) != saved_timeout:
                 db_set_setting(active_pid, "specialist_timeout_sec", str(int(chosen_timeout)))
