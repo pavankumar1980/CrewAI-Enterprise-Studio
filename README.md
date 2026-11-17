@@ -7,7 +7,9 @@ A Streamlit application for building and running project-scoped, multi-agent Cre
 - Manage multiple projects and their crew objectives.
 - Compose agents with individual roles, goals, task instructions, model profiles, tools, skills, and MCP integrations.
 - Run sequential, hierarchical, parallel, and peer-review orchestration patterns.
+- In the bounded dynamic-specialist hierarchical mode, let the manager route tasks to active workers, who can dispatch up to three one-time tasks to inactive agents already configured in the project catalog.
 - Configure worker and manager LLM profiles, including local Ollama and supported API providers.
+- Optionally choose an `[Auto - Best Fit]` local model per agent or enable project-wide task-aware model selection using the available Ollama inventory and hardware.
 - Configure embedding providers independently from chat models for semantic PDF and CSV search.
 - Use built-in tools for local file reading/writing, directory listing, shell diagnostics, web search, and document search.
 - Browse execution traces and export deliverables as Markdown or PDF.
@@ -71,10 +73,12 @@ Open the local URL printed by Streamlit. On first launch, the application initia
 1. Select or create a project in **Projects & Automations Hub**.
 2. Add and test model profiles in **LLM Connections**. Mark a profile as the project-default worker model if desired; choose a separate profile for the hierarchical manager when needed.
 3. Configure agents and assign the tools, skills, MCP servers, and model profiles they need.
-4. Choose an orchestration pattern and set the objective in **Crew Studio**, then execute the automation.
+4. Choose an orchestration pattern and set the objective in **Crew Studio**, then execute the automation. For runtime specialist selection, choose **Hierarchical (Manager + Bounded Dynamic Specialists)**; the manager routes tasks to active agents, who can use up to three different configured agent profiles that are not already active in the crew.
 5. Review the result and per-agent task outputs. Use **Traces** to revisit and export completed runs.
 
 Tool availability depends on each agent's assigned tools and security control. In particular, file-writing, shell, and custom Python tools can affect the local machine; only enable them for trusted workflows.
+Dynamic specialists cannot create agents or tools, do not receive project credentials in their prompts, and cannot recursively dispatch further specialists. Their model, enabled tools, security control, and MCP servers come from their existing project agent profile.
+Specialist execution timeouts can be configured in Crew Studio. Auto model selection prefers an installed, task-appropriate Ollama profile that fits the detected memory budget; if no candidate qualifies, execution falls back to the assigned or project-default model.
 
 ## Generated code sample
 
